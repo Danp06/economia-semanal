@@ -104,10 +104,82 @@ function pasos(min, max, n) {
   return out;
 }
 const dibujos = [];
+const PERIODS = [[7, '1 sem', '1 semana'], [30, '1 mes', '1 mes'], [91, '3 m', '3 meses'], [182, '6 m', '6 meses'], [365, '1 año', '1 año'], [1826, '5 años', '5 años']];
+/* La inflación de doce meses que trae el reporte, como número. */
+function inflation() {
+  const d = C.colombia.datos.find(x => x.nombre === 'Inflación'), n = d ? parseFloat(d.cifra.replace(',', '.')) : NaN;
+  return Number.isFinite(n) ? n : null;
+}
+/* Los últimos «days» días de una gráfica. */
+function slice(o, days) {
+  const from = aFecha(o.fechas[o.fechas.length - 1]);
+  from.setDate(from.getDate() - days);
+  const i = Math.max(0, o.fechas.findIndex(d => aFecha(d) >= from));
+  return {...o, fechas: o.fechas.slice(i), series: o.series.map(q => ({...q, valores: q.valores.slice(i)})), pesos: o.pesos ? o.pesos.slice(i) : null, fmtX: days <= 91 ? corta : mesAnio};
+}
+/* Gráfica de línea con periodos y pantalla completa. Si cambia «o», se llama .redraw().
+   o.long: los datos semanales para 5 años. o.compare: cada línea se muestra como cambio en % desde el comienzo. */
 function grafica(o) {
-  const caja = h('div');
-  dibujos.push({caja, pintar: () => linea(caja, o)});
-  return caja;
+  let days = 365;
+  function view(full) {
+    const plot = h('div'), change = h('div', {class: 'chart-change', 'aria-live': 'polite'});
+    const periods = PERIODS.filter(([d]) => d <= 365 || o.long);
+    const buttons = periods.map(([d, t, name]) => {
+      const b = h('button', {type: 'button', 'aria-label': name}, t);
+      b.addEventListener('click', () => { days = d; draw(); });
+      return b;
+    });
+    const open = full ? null : h('button', {type: 'button', class: 'chart-open'}, 'Pantalla completa');
+    open?.addEventListener('click', openFull);
+    function draw() {
+      buttons.forEach((b, i) => b.setAttribute('aria-pressed', String(periods[i][0] === days)));
+      let part = slice(days > 365 ? {...o, ...o.long} : o, days);
+      const moved = v => (v[v.length - 1] / v[0] - 1) * 100;
+      const figure = v => h('b', {class: color(v)}, porc(v));
+      const since = ` desde el ${media(part.fechas[0])} de ${aFecha(part.fechas[0]).getFullYear()}`;
+      const lines = [], end = [];
+      if (o.compare) {
+        part = {...part, series: part.series.map(q => ({...q, valores: q.valores.map(v => (v / q.valores[0] - 1) * 100)}))};
+        lines.push(...part.series.map(q => h('span', {class: 'chart-key'}, h('i', {style: `background:${q.color}`, 'aria-hidden': 'true'}), q.nombre + ' ', figure(q.valores[q.valores.length - 1]))),
+          h('span', {}, `En pesos,${since}`));
+        end.push(...part.series.map(q => ({name: q.nombre, color: q.color, moved: q.valores[q.valores.length - 1]})));
+      } else {
+        const own = moved(part.series[0].valores), pesos = part.pesos ? moved(part.pesos) : null;
+        lines.push(h('span', {}, figure(own), part.pesos ? [' en dólares · ', figure(pesos), ' en pesos'] : null, since));
+        const cost = inflation();
+        if (days === 365 && cost !== null)
+          lines.push(h('span', {}, h('b', {}, (pesos ?? own) > cost ? 'Rindió más' : 'Rindió menos'), ` que la inflación de doce meses (${pct(cost)}).`));
+      }
+      if (!o.compare) {
+        const own = moved(part.series[0].valores), pesos = part.pesos ? moved(part.pesos) : null;
+        end.push({moved: pesos ?? own, own: pesos === null ? null : own});
+      }
+      change.replaceChildren(...(o.summary ? o.summary({days, from: part.fechas[0], end}) : lines));
+      if (plot.clientWidth) linea(plot, {...part, banda: days > 7 ? o.banda : null,
+        alto: full ? Math.max(200, innerHeight - (innerHeight < 500 ? 190 : 300)) : o.alto});
+    }
+    const box = h('div', {class: 'chart'},
+      h('div', {class: 'segmento', role: 'group', 'aria-label': 'Periodo'}, buttons), change, plot, open);
+    return {box, draw, plot};
+  }
+  function openFull() {
+    const close = h('button', {type: 'button', class: 'chart-close'}, 'Cerrar');
+    const big = view(true);
+    const dialog = h('dialog', {class: 'chart-full', 'aria-label': o.title}, h('div', {class: 'chart-head'}, h('h2', {}, o.title), close), big.box);
+    const end = () => { if (!dialog.isConnected) return; removeEventListener('resize', big.draw); ocultarTip(); document.body.append(tip); dialog.remove(); small.draw(); };
+    close.addEventListener('click', () => { dialog.close(); end(); });
+    dialog.addEventListener('close', end);  // con Escape o el botón de atrás
+    document.body.append(dialog);
+    dialog.append(tip);  // si queda fuera, el diálogo lo tapa
+    dialog.showModal();
+    big.draw();
+    addEventListener('resize', big.draw);
+  }
+  const small = view(false);
+  dibujos.push({caja: small.plot, pintar: small.draw});  // se pinta cuando se ve: ver pintar()
+  small.draw();
+  small.box.redraw = small.draw;
+  return small.box;
 }
 function linea(caja, o) {
   const W = Math.max(caja.clientWidth, 220), alto = o.alto || 220, P = {izq: 50, der: 10, arr: 10, aba: 26};
@@ -142,15 +214,17 @@ function linea(caja, o) {
   const ir = (i, cx, cy) => {
     actual = i;
     cruz.setAttribute('x1', X(i)); cruz.setAttribute('x2', X(i)); cruz.style.display = '';
-    mostrarTip(cx, cy, [media(o.fechas[i]), ...o.series.map(q => `${o.fmt(q.valores[i])} ${q.nombre}`)]);
+    mostrarTip(cx, cy, [`${media(o.fechas[i])} de ${aFecha(o.fechas[i]).getFullYear()}`, ...o.series.map(q => `${o.fmt(q.valores[i])} ${q.nombre}`)]);
   };
   const salir = () => { cruz.style.display = 'none'; ocultarTip(); };
-  g.addEventListener('pointermove', e => {
+  const point = e => {
     const b = g.getBoundingClientRect(), px = (e.clientX - b.left) * W / b.width;
     let mejor = 0;
     for (let i = 1; i < n; i++) if (Math.abs(X(i) - px) < Math.abs(X(mejor) - px)) mejor = i;
     ir(mejor, e.clientX, e.clientY);
-  });
+  };
+  g.addEventListener('pointermove', point);
+  g.addEventListener('pointerdown', point);
   g.addEventListener('pointerleave', salir);
   g.addEventListener('blur', salir);
   g.addEventListener('keydown', e => {
@@ -260,18 +334,16 @@ function simulator() {
   const groups = [...new Set(assets.map(a => a.group))];
   let chosen = assets[0], group = chosen.group;
 
-  /* cifra */
+  /* 1. cuánto */
   const amount = h('input', {id: 'sim-amount', type: 'text', inputmode: 'numeric', autocomplete: 'off', value: num(1000000)});
   const money = () => Number(amount.value.replace(/\D/g, ''));
-  const quick = [[100000, '$100.000'], [1000000, '$1 millón'], [5000000, '$5 millones'], [20000000, '$20 millones']]
-    .map(([v, t]) => { const b = h('button', {type: 'button'}, t); b.value = v; b.addEventListener('click', () => { amount.value = num(v); update(); }); return b; });
 
-  /* en qué: un botón que abre una lista con buscador */
+  /* 2. en qué: un botón que abre una lista con buscador */
   const trigger = h('button', {type: 'button', class: 'sim-trigger', 'aria-expanded': 'false', 'aria-controls': 'sim-picker', 'aria-describedby': 'sim-in'});
   const search = h('input', {id: 'sim-search', type: 'search', autocomplete: 'off', placeholder: 'Ecopetrol, Apple, oro…', 'aria-label': 'Buscar'});
   const chips = groups.map(g => { const b = h('button', {type: 'button'}, g); b.addEventListener('click', () => { group = g; search.value = ''; list(); }); return b; });
   const found = h('div', {class: 'sim-list'});
-  const close = h('button', {type: 'button', class: 'sim-close'}, 'Cerrar sin cambiar');
+  const close = h('button', {type: 'button', class: 'sim-link'}, 'Cerrar sin cambiar');
   const picker = h('div', {id: 'sim-picker', class: 'sim-picker', hidden: ''}, search,
     h('div', {class: 'sim-chips', role: 'group', 'aria-label': 'Categorías'}, chips), found, close);
   function list() {
@@ -285,7 +357,7 @@ function simulator() {
       return b;
     };
     found.replaceChildren(...(rows.length
-      ? [h('p', {class: 'sim-col'}, h('span', {}, q ? 'Resultados' : group), h('span', {}, 'Esta semana')), ...rows.map(row)]
+      ? [h('p', {class: 'sim-col'}, h('span', {}, q ? 'Resultados' : group), h('span', {}, 'Cambio esta semana')), ...rows.map(row)]
       : [h('p', {}, `No tenemos «${search.value.trim()}». Prueba con el nombre de la empresa o mira las categorías.`)]));
   }
   function show(open) {
@@ -295,6 +367,7 @@ function simulator() {
       // en pantallas táctiles no se abre el teclado sin pedirlo: taparía la lista
       (matchMedia('(pointer: fine)').matches ? search : chips[groups.indexOf(group)]).focus({preventScroll: true});
     } else {
+      chart?.redraw();  // mientras estaba oculta no se podía dibujar
       trigger.focus({preventScroll: true}); trigger.scrollIntoView({block: 'nearest'});
     }
   }
@@ -304,7 +377,7 @@ function simulator() {
   search.addEventListener('keydown', e => { if (e.key === 'Enter') found.querySelector('button')?.click(); });
   picker.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); show(false); } });
 
-  /* cuánto cambia */
+  /* Pestaña «Si sube o baja»: una suposición */
   function control(id, text) {
     const input = h('input', {id, type: 'range', step: '0.1', value: '0'});
     const label = h('label', {for: id}, text), value = h('b');
@@ -323,23 +396,121 @@ function simulator() {
     }};
   }
   const price = control('sim-price', 'Si el precio cambia'), fx = control('sim-fx', 'Y el dólar cambia');
-  const presets = h('div', {class: 'sim-chips', role: 'group', 'aria-label': 'Ejemplos'});
-  const presetNote = h('p', {class: 'nota'});
+  const presets = h('div', {class: 'sim-chips', role: 'group', 'aria-labelledby': 'sim-try'});
   const result = h('div', {class: 'sim-result', 'aria-live': 'polite', 'aria-atomic': 'true'});
-  const calc = h('div', {class: 'sim-calc'}, result, h('div', {class: 'sim-field'}, h('span', {class: 'sim-label'}, 'Prueba con lo que ya pasó'), presets, presetNote), price.box, fx.box);
+  const what = h('div', {class: 'sim-what'}, result,
+    h('div', {class: 'sim-controls'}, h('div', {class: 'sim-field'}, h('span', {class: 'sim-label', id: 'sim-try'}, 'Prueba con lo que ya pasó'), presets), price.box, fx.box));
+
+  /* Pestaña «Cómo le ha ido»: lo que pasó */
+  const chartData = {banda: [D.desde, D.hasta]};
+  let chart = null, loading = null;
+  const chartSlot = h('div'), status = h('p', {class: 'nota', role: 'status', hidden: ''});
+  const versus = h('select', {id: 'sim-vs'}, h('option', {value: ''}, 'Elige con qué'),
+    groups.map(g => h('optgroup', {label: g}, assets.filter(a => a.group === g).map(a => h('option', {value: a.id}, a.name)))));
+  const add = h('button', {type: 'button', class: 'sim-link'}, '+ Comparar con otra cosa');
+  const remove = h('button', {type: 'button', class: 'sim-link'}, 'Quitar la comparación');
+  const versusField = h('div', {class: 'sim-field', hidden: ''}, h('label', {for: 'sim-vs'}, 'Comparar con'), versus, remove);
+  const past = h('div', {class: 'sim-past'}, chartSlot, add, versusField);
+  add.addEventListener('click', () => { add.hidden = true; versusField.hidden = false; versus.focus(); });
+  remove.addEventListener('click', () => { versus.value = ''; versusField.hidden = true; add.hidden = false; paintChart(chosen); add.focus(); });
+  versus.addEventListener('change', () => paintChart(chosen));
+  const other = () => assets.find(x => x.id === versus.value && x !== chosen) || null;
+  /* En el sitio, los precios históricos van aparte: se bajan la primera vez que se abre esta pestaña. */
+  const missing = a => !!D.history_file && !!a && a.id !== 'USD' && !a.history;
+  function load() {
+    status.hidden = false;
+    status.replaceChildren('Cargando la gráfica…');
+    loading ||= fetch(D.history_file).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(all => { for (const x of assets) Object.assign(x, all[x.id]); });
+    loading.then(() => paintChart(chosen), () => {
+      loading = null;
+      const retry = h('button', {type: 'button', class: 'sim-link'}, 'Intentar de nuevo');
+      retry.addEventListener('click', load);
+      status.replaceChildren('No se pudo cargar la gráfica. Revisa tu conexión. ', retry);
+    });
+  }
+  chartSlot.append(status);
+  dibujos.push({caja: chartSlot, pintar: () => { if (missing(chosen) || missing(other())) load(); }});
+  /* Los datos de una opción: diarios para un año o semanales para cinco; value en su moneda y cop en pesos. */
+  function rows(a, long) {
+    return (long ? M.weeks : M.trm).map(([date, rate], i) => {
+      const value = a.id === 'USD' ? rate : (long ? a.long : a.history)?.[i] ?? null;
+      return {date, value, cop: value === null ? null : a.usd ? value * rate : value};
+    });
+  }
+  function lines(a, b, long) {
+    const first = rows(a, long), second = b && rows(b, long);
+    const keep = first.map((_, i) => i).filter(i => first[i].value !== null && (!b || second[i].value !== null));
+    const series = (list, key, color, nombre) => ({nombre, color, valores: keep.map(i => list[i][key])});
+    return {fechas: keep.map(i => first[i].date), pesos: !b && a.usd ? keep.map(i => first[i].cop) : null,
+      series: b ? [series(first, 'cop', 'var(--sube)', a.name), series(second, 'cop', 'var(--oro)', b.name)] : [series(first, 'value', 'var(--sube)', '')]};
+  }
+  /* La cifra de quien lee, llevada al periodo de la gráfica. */
+  function story({days, from, end}) {
+    const start = money(), cost = inflation();
+    if (!start) return [h('span', {}, 'Escribe arriba cuánto tienes para ver en cuánto estaría.')];
+    const when = `${media(from)} de ${aFecha(from).getFullYear()}`;
+    const figure = v => h('b', {class: tone(v)}, porc(v));
+    const head = `Si hubieras puesto ${pesos(start)} el ${when}, al ${media(D.hasta)} de ${aFecha(D.hasta).getFullYear()} tendrías`;
+    if (end.length > 1) return [h('span', {}, head + ':'), ...end.map(e =>
+      h('span', {class: 'chart-key'}, h('i', {style: `background:${e.color}`, 'aria-hidden': 'true'}), `${e.name}: `, h('b', {}, pesos(start * (1 + e.moved / 100))), ' ', figure(e.moved)))];
+    const {moved, own} = end[0];
+    const out = [h('p', {class: 'sim-total'}, head + ' ', h('strong', {}, pesos(start * (1 + moved / 100)))),
+      h('span', {}, figure(moved), own === null ? '' : ' en pesos (el precio en dólares: ', own === null ? null : [figure(own), ')'])];
+    if (days === 365 && cost !== null) out.push(h('span', {}, h('b', {}, moved > cost ? 'Le ganó' : 'No le ganó'), ` a la inflación de doce meses (${pct(cost)}).`));
+    return out;
+  }
+  function paintChart(a) {
+    if (versus.value === a.id) versus.value = '';
+    const b = other();
+    if (missing(a) || missing(b)) {
+      if (chart) chart.hidden = true;
+      if (chartSlot.clientWidth) load();
+      return;
+    }
+    status.hidden = true;
+    const short = lines(a, b, false), enough = short.fechas.length > 1;
+    if (chart) chart.hidden = !enough;
+    if (!enough) { status.hidden = false; status.replaceChildren('No hay suficientes datos para la gráfica.'); return; }
+    const unit = a.id === 'USD' ? 'pesos' : a.unit;
+    Object.assign(chartData, short, {title: b ? `${a.name} y ${b.name}` : a.name, compare: !!b, long: lines(a, b, true), summary: story,
+      alto: innerWidth >= 900 ? 260 : 230,
+      fmtEje: b ? v => v.toLocaleString('es-CO', {maximumFractionDigits: 1}) + ' %' : v => v >= 10000 ? num(v / 1000) + ' mil' : v.toLocaleString('es-CO', {maximumFractionDigits: 2}),
+      fmt: b ? porc : v => `${num(v, v < 100 ? 2 : 0)} ${unit}`,
+      descripcion: (b ? `Cambio en pesos de ${a.name} y ${b.name}.` : `Precio de ${a.name} en ${unit}.`) + ' Usa las flechas para recorrer los datos.'});
+    if (!chart) chartSlot.append(chart = grafica(chartData));
+    chart.redraw();  // recién creada aún no estaba en la página: hay que pintarla
+  }
+
+  /* Las dos preguntas, separadas en pestañas */
+  const panels = [['what', 'Si sube o baja', what], ['past', 'Cómo le ha ido', past]];
+  const tabs = panels.map(([id, name]) => h('button', {type: 'button', role: 'tab', id: `sim-tab-${id}`, 'aria-controls': `sim-panel-${id}`}, name));
+  panels.forEach(([id, , el]) => { el.id = `sim-panel-${id}`; el.setAttribute('role', 'tabpanel'); el.setAttribute('aria-labelledby', `sim-tab-${id}`); });
+  function open(i) {
+    tabs.forEach((tab, j) => { tab.setAttribute('aria-selected', String(i === j)); tab.tabIndex = i === j ? 0 : -1; panels[j][2].hidden = i !== j; });
+    if (i === 1) { if (missing(chosen) || missing(other())) load(); else chart?.redraw(); }
+  }
+  tabs.forEach((tab, i) => {
+    tab.addEventListener('click', () => open(i));
+    tab.addEventListener('keydown', e => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault(); e.stopPropagation();
+      open(1 - i); tabs[1 - i].focus();
+    });
+  });
+  const calc = h('div', {class: 'sim-calc'}, h('div', {class: 'sim-tabs', role: 'tablist', 'aria-label': 'Qué quieres ver'}, tabs), what, past);
 
   let options = [];
   function update() {
     const start = money(), p = price.paint(), moved = fx.paint(), d = chosen.usd ? moved : 0;
     const end = start * (1 + p / 100) * (1 + d / 100), diff = Math.round(end - start);
-    quick.forEach(b => b.setAttribute('aria-pressed', String(Number(b.value) === start)));
     options.forEach(o => o.button.setAttribute('aria-pressed', String(Math.abs(o.price - p) < .05 && Math.abs(o.fx - d) < .05)));
     if (!start) return result.replaceChildren(h('p', {}, 'Escribe arriba cuánto tienes para hacer la cuenta.'));
-    const lines = [h('p', {class: 'sim-total'}, 'Quedarías con ', h('strong', {}, pesos(end))),
+    const text = [h('p', {class: 'sim-total'}, 'Quedarías con ', h('strong', {}, pesos(end))),
       h('p', {class: diff > 0 ? 'mas-v' : diff < 0 ? 'menos' : ''}, diff ? `${diff > 0 ? 'Ganas' : 'Pierdes'} ${pesos(Math.abs(diff))} (${porc((end / start - 1) * 100)})` : 'Igual que al empezar.')];
-    if (chosen.usd && p * d < 0 && diff) lines.push(h('p', {class: 'nota'}, `El precio en dólares ${mueve(p)} y el dólar ${mueve(d)}. Juntando los dos, en pesos ${diff < 0 ? 'pierdes' : 'ganas'}.`));
-    if (diff < 0 && end > 0) lines.push(h('p', {class: 'nota'}, `Para volver a ${pesos(start)} tendría que subir ${pct((start / end - 1) * 100)}.`));
-    result.replaceChildren(...lines);
+    if (chosen.usd && p * d < 0 && diff) text.push(h('p', {class: 'nota'}, `El precio en dólares ${mueve(p)} y el dólar ${mueve(d)}. Juntando los dos, en pesos ${diff < 0 ? 'pierdes' : 'ganas'}.`));
+    if (diff < 0 && end > 0) text.push(h('p', {class: 'nota'}, `Para volver a ${pesos(start)} tendría que subir ${pct((start / end - 1) * 100)}.`));
+    result.replaceChildren(...text);
   }
   function set(p, d) { price.input.value = p; fx.input.value = d; update(); }
   function pick(a) {
@@ -350,27 +521,28 @@ function simulator() {
     price.label.textContent = a.id === 'USD' ? 'Si el dólar cambia' : a.usd ? 'Si el precio en dólares cambia' : 'Si el precio cambia';
     fx.box.hidden = !a.usd;
     const tenth = v => Math.round(v * 10) / 10;
-    options = [['Esta semana', a.week, a.usd && dollar ? dollar.week : 0], ['Su peor semana', a.worst, 0], ['Su mejor semana', a.best, 0]]
+    options = [['Esta semana', a.week, a.usd && dollar ? dollar.week : 0], ['Peor semana del año', a.worst, 0], ['Mejor semana del año', a.best, 0]]
       .filter(o => o[1] !== null).map(([name, p, d]) => {
         const button = h('button', {type: 'button'}, name, h('span', {}, porc(p)));
         button.addEventListener('click', () => set(tenth(p), tenth(d)));
         return {button, price: tenth(p), fx: tenth(d)};
       });
     presets.replaceChildren(...options.map(o => o.button));
-    presetNote.textContent = a.worst === null ? 'No hay un año completo de precios para comparar.'
-      : `Peor y mejor semana del último año${a.usd ? ', sin contar el dólar' : ''}.`;
     set(options[0].price, options[0].fx);
+    paintChart(a);
   }
-  amount.addEventListener('input', () => { const n = money(); amount.value = n ? num(Math.min(n, 1e12)) : ''; update(); });
+  amount.addEventListener('input', () => { const n = money(); amount.value = n ? num(Math.min(n, 1e12)) : ''; update(); chart?.redraw(); });
   pick(chosen);
+  open(0);
   return [
     h('h1', {}, '¿Cuánto ', resalta('te quedaría?')),
-    h('p', {class: 'sub'}, 'Pon cuánto tienes, elige en qué y mira cuánto quedaría. Es una cuenta, no un pronóstico.'),
+    h('p', {class: 'sub'}, 'Pon cuánto tienes y elige en qué. Es una cuenta, no un pronóstico.'),
     h('div', {class: 'sim'},
-      h('div', {class: 'sim-field'}, h('label', {for: 'sim-amount'}, 'Tengo (en pesos)'), amount, h('div', {class: 'sim-chips', role: 'group', 'aria-label': 'Cifras de ejemplo'}, quick)),
-      h('div', {class: 'sim-field'}, h('span', {class: 'sim-label', id: 'sim-in'}, 'En'), trigger),
+      h('div', {class: 'sim-top'},
+        h('div', {class: 'sim-field'}, h('label', {for: 'sim-amount'}, 'Tengo (en pesos)'), amount),
+        h('div', {class: 'sim-field'}, h('span', {class: 'sim-label', id: 'sim-in'}, 'En'), trigger)),
       picker, calc),
-    nota('No incluye comisiones, impuestos ni dividendos. Lo que escribes no se guarda ni se envía. Precios de Yahoo Finance y TRM oficial.')];
+    nota('No incluye comisiones, impuestos, dividendos ni acciones repartidas. Lo que escribes no se guarda ni se envía. Precios de Yahoo Finance y TRM oficial.')];
 }
 
 function signature() {
@@ -416,7 +588,7 @@ function dolar() {
     h('h1', {}, `El dólar ${mueve(x.per)} ${pct(x.per)} y quedó en `, resalta(num(x.hoy) + ' pesos')),
     h('p', {class: 'sub'}, d.bajada),
     datosFila([['En la semana', porc(x.per)], ['En un mes', porc(x.mes)], ['En un año', porc(x.ano), `entre ${num(x.min[1])} (${conAnio(x.min[0])}) y ${num(x.max[1])} (${conAnio(x.max[0])})`]]),
-    bloque('Precio en el último año', grafica({fechas: M.trm.map(p => p[0]), banda: [D.desde, D.hasta], fmtX: mesAnio, fmtEje: v => num(v), fmt: v => num(v) + ' pesos',
+    bloque('Cómo se ha movido el precio', grafica({title: 'Precio del dólar', long: {fechas: M.weeks.map(p => p[0]), series: [{nombre: '', valores: M.weeks.map(p => p[1]), color: 'var(--sube)'}]}, fechas: M.trm.map(p => p[0]), banda: [D.desde, D.hasta], fmtX: mesAnio, fmtEje: v => num(v), fmt: v => num(v) + ' pesos',
       series: [{nombre: '', valores: M.trm.map(p => p[1]), color: 'var(--sube)'}], descripcion: 'Precio del dólar en pesos en los últimos doce meses. Usa las flechas para recorrer los días.'}), fuentes([['TRM en datos.gov.co', 'https://www.datos.gov.co/d/32sa-8pi3']])),
     bloque('Por qué se movió', d.causas.map(c => causa(c, null, true))),
     bloque('Qué puede moverlo', fuerzas(d.abajo, d.arriba), nota('Son las fuerzas que suelen moverlo; no todas pesaron esta semana.')),
@@ -462,23 +634,28 @@ function oro() {
   const enPesos = serie.map(([f, v]) => [f, v * trm(f) / ONZA]);
   const ultimo = serie[serie.length - 1][1], gramo = enPesos[enPesos.length - 1][1];
   const tope = serie.reduce((a, b) => b[1] > a[1] ? b : a);
-  const caja = h('div');
-  const op = {fechas: serie.map(x => x[0]), banda: [D.desde, D.hasta], fmtX: mesAnio};
+  let caja = null;
+  const op = {title: 'Precio del oro', fechas: serie.map(x => x[0]), banda: [D.desde, D.hasta]};
   const poner = moneda => {
     const pesos = moneda === 'cop', datos = pesos ? enPesos : serie;
+    const gold = M.scenarios.find(a => a.id === 'GC=F');
+    const weekly = (gold ? M.weeks : []).map(([d, rate], i) => [d, gold.long[i], rate]).filter(p => p[1] !== null);
     Object.assign(op, {series: [{nombre: '', valores: datos.map(x => x[1]), color: 'var(--oro)'}],
+      pesos: pesos ? null : enPesos.map(x => x[1]),
+      long: weekly.length ? {fechas: weekly.map(p => p[0]), pesos: pesos ? null : weekly.map(p => p[1] * p[2] / ONZA),
+        series: [{nombre: '', valores: weekly.map(p => pesos ? p[1] * p[2] / ONZA : p[1]), color: 'var(--oro)'}]} : null,
       fmtEje: v => pesos ? num(v / 1000) + ' mil' : num(v), fmt: v => pesos ? `${plata(v)} el gramo` : `US$ ${num(v)} la onza`,
       descripcion: `Precio del oro en ${pesos ? 'pesos por gramo' : 'dólares por onza'} en el último año. Usa las flechas para recorrer los días.`});
-    if (caja.clientWidth) linea(caja, op);
+    caja?.redraw();
   };
   poner('usd');
-  dibujos.push({caja, pintar: () => linea(caja, op)});
+  caja = grafica(op);
   return bloque('Oro', nota('Suele subir cuando los inversionistas buscan refugio y bajar cuando las tasas pagan más.'),
     datosFila([['Una onza (31 gramos)', 'US$ ' + num(ultimo), 'contrato de futuros'], ['Un gramo en pesos', plata(gramo), 'con la TRM, sin costos de compra'],
       [`En ${ANIO}`, porc(desdeEnero(serie)), `en pesos ${porc(desdeEnero(enPesos))}`], ['Desde su máximo del año', porc((ultimo / tope[1] - 1) * 100), 'el ' + media(tope[0])]]),
     h('p', {class: 'te'}, h('strong', {}, 'Ten en cuenta: '), 'no paga intereses ni dividendos, y comprarlo tiene costos.'),
-    carpeta('El oro, a fondo', 'Precio de un año, por qué se movió y qué esperan.',
-      h('h3', {class: 'grupo-t'}, 'Precio en el último año'),
+    carpeta('El oro, a fondo', 'Cómo se ha movido, por qué y qué esperan.',
+      h('h3', {class: 'grupo-t'}, 'Cómo se ha movido el precio'),
       segmento('Moneda de la gráfica', [['usd', 'En dólares'], ['cop', 'En pesos']], 'usd', poner), h('div', {class: 'aire'}, caja),
       nota('En Colombia cuenta la de pesos: junta lo que hizo el oro y lo que hizo el dólar.'),
       h('h3', {class: 'grupo-t'}, 'Por qué se movió'), o.semana ? causa({...o.semana}, o.semana.titulo, true) : null, h('p', {}, o.ano),
@@ -624,10 +801,10 @@ function ir(primera) {
   if (!primera) p.caja.querySelector('h1').focus({preventScroll: true});
 }
 function pintar() { for (const d of dibujos) if (d.caja.clientWidth) d.pintar(); }
-addEventListener('hashchange', () => ir(false));
+addEventListener('hashchange', () => { document.querySelector('dialog[open]')?.close(); ir(false); });
 addEventListener('keydown', e => {
   if ((e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') || e.altKey || e.ctrlKey || e.metaKey) return;
-  if (e.target.closest('input, select, svg') || document.querySelector('[popover]:popover-open')) return;
+  if (e.target.closest('input, select, svg') || document.querySelector('[popover]:popover-open, dialog[open]')) return;
   const p = PANTALLAS[actual + (e.key === 'ArrowRight' ? 1 : -1)];
   if (p) location.hash = p.id;
 });
